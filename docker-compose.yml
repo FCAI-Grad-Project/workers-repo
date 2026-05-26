@@ -1,0 +1,20 @@
+services:
+  email-sender:
+    build:
+      context: .
+      dockerfile: Dockerfile.python
+    restart: unless-stopped
+    command: python -u workers/email_sender/consumer.py
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS}
+      MAILTRAP_TOKEN: ${MAILTRAP_TOKEN}
+      MAILTRAP_INBOX_ID: ${MAILTRAP_INBOX_ID}
+    networks:
+      - project
+
+networks:
+  project:
+    external: true

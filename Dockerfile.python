@@ -1,0 +1,4 @@
+FROM python:3.12-slim
+WORKDIR /app
+COPY workers/ workers/
+RUN find workers/ -name "requirements.txt" -exec pip install --no-cache-dir -r {} \;
