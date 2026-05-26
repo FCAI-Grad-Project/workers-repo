@@ -25,6 +25,8 @@ async def on_message(message: aio_pika.abc.AbstractIncomingMessage, client: http
             subject=data["subject"],
             html=data.get("html", ""),
             text=data.get("text", ""),
+            from_email=data["from"]["email"],
+            from_name=data["from"]["name"],
         )
         await message.ack()
         log.info("Sent email to %s", data["to"])

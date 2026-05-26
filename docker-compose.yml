@@ -1,4 +1,21 @@
 services:
+  reminder-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.bun
+    container_name: reminder-worker
+    command: bun workers/reminders/consumer.ts
+    restart: unless-stopped
+    environment:
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      POSTGRES_URL: ${POSTGRES_URL}
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/firebase-service-account.json
+    volumes:
+      - ./secrets/firebase-service-account.json:/run/secrets/firebase-service-account.json:ro
+    networks:
+      - project
+
   email-sender:
     build:
       context: .
@@ -18,3 +35,5 @@ services:
 networks:
   project:
     external: true
+    name: grad-project
+

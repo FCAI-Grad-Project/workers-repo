@@ -1,0 +1,213 @@
+import { Worker, Queue } from "bullmq";
+import admin from "firebase-admin";
+import { DateTime } from "luxon";
+import { SQL } from "bun";
+
+// ── Types ────────────────────────────────────────────────────────────────────
+
+type Meal = "breakfast" | "lunch" | "dinner";
+
+interface PreferencesMessage {
+  user_id: string;
+  time_zone: string;
+  meals: Array<{ meal: Meal; time: string }>; // only meals with reminder enabled
+}
+
+interface SendMessage {
+  user_id: string;
+  meal: Meal;
+}
+
+interface NotificationMessage {
+  user_id: string;
+  title: string;
+  body: string;
+  data?: Record<string, string>;
+}
+
+// ── Constants ────────────────────────────────────────────────────────────────
+
+const PREF_QUEUE = "reminder-preferences";
+const SEND_QUEUE = "reminder-send";
+const NOTIFY_QUEUE = "notification-send";
+
+const MEAL_COPY: Record<Meal, { title: string; body: string }> = {
+  breakfast: {
+    title: "Breakfast Reminder",
+    body: "Time to log your breakfast!",
+  },
+  lunch: { title: "Lunch Reminder", body: "Time to log your lunch!" },
+  dinner: { title: "Dinner Reminder", body: "Time to log your dinner!" },
+};
+
+// ── Firebase ─────────────────────────────────────────────────────────────────
+
+let fcm_ready = false;
+
+function messaging(): admin.messaging.Messaging {
+  if (!fcm_ready) {
+    admin.initializeApp({ credential: admin.credential.applicationDefault() });
+    fcm_ready = true;
+  }
+  return admin.messaging();
+}
+
+// ── Database ─────────────────────────────────────────────────────────────────
+
+const db = new SQL(process.env.POSTGRES_URL!);
+
+async function get_tokens(user_id: string): Promise<string[]> {
+  const rows =
+    await db`SELECT token FROM "DeviceToken" WHERE user_id = ${user_id}`;
+  return rows.map((r: { token: string }) => r.token);
+}
+
+async function delete_stale_tokens(tokens: string[]): Promise<void> {
+  await db`DELETE FROM "DeviceToken" WHERE token = ANY(${db.array(tokens, "TEXT")})`;
+}
+
+// ── Timing ───────────────────────────────────────────────────────────────────
+
+function ms_until_next(time_zone: string, time_str: string): number {
+  const [hour, minute] = time_str.split(":").map(Number);
+  const now = DateTime.now().setZone(time_zone);
+  let target = now.set({ hour, minute, second: 0, millisecond: 0 });
+  if (target <= now) target = target.plus({ days: 1 });
+  return Math.max(1, Math.floor(target.toMillis() - Date.now()));
+}
+
+// Schedule the daily re-publish 5 minutes after midnight in the user's timezone
+function ms_until_reschedule(time_zone: string): number {
+  const now = DateTime.now().setZone(time_zone);
+  const target = now.plus({ days: 1 }).startOf("day").plus({ minutes: 5 });
+  return Math.max(1, Math.floor(target.toMillis() - Date.now()));
+}
+
+// ── Redis connection ──────────────────────────────────────────────────────────
+
+const connection = {
+  host: process.env.REDIS_HOST ?? "redis",
+  port: Number(process.env.REDIS_PORT ?? "6379"),
+};
+
+function log(msg: string) {
+  console.log(`[${new Date().toISOString()}] ${msg}`);
+}
+
+// ── Queues (for publishing delayed jobs) ─────────────────────────────────────
+
+const sendQueue = new Queue(SEND_QUEUE, { connection });
+const prefQueue = new Queue(PREF_QUEUE, { connection });
+
+// ── Workers ───────────────────────────────────────────────────────────────────
+
+new Worker(
+  PREF_QUEUE,
+  async (job) => {
+    const data = job.data as PreferencesMessage;
+    log(`[pref] Job ${job.id} received — user=${data.user_id} tz=${data.time_zone} meals=${data.meals.length}`);
+
+    for (const { meal, time } of data.meals) {
+      const delay = ms_until_next(data.time_zone, time);
+      log(`[pref] Queuing ${meal} send for user=${data.user_id} at ${time} (delay=${delay}ms / ${(delay / 60000).toFixed(1)}min)`);
+      await sendQueue.add(
+        "send",
+        { user_id: data.user_id, meal } satisfies SendMessage,
+        { delay, removeOnComplete: true },
+      );
+    }
+
+    // Re-queue preferences at midnight+5 so tomorrow's cycle is scheduled in
+    // Redis, not in memory — survives worker restarts
+    const rescheduleDelay = ms_until_reschedule(data.time_zone);
+    log(`[pref] Queuing reschedule for user=${data.user_id} in ${(rescheduleDelay / 3600000).toFixed(2)}h`);
+    await prefQueue.add("preferences", data, {
+      delay: rescheduleDelay,
+      removeOnComplete: true,
+    });
+
+    log(`[pref] Done scheduling reminders for user=${data.user_id}`);
+  },
+  { connection, concurrency: 20 },
+);
+
+new Worker(
+  SEND_QUEUE,
+  async (job) => {
+    const data = job.data as SendMessage;
+    log(`[send] Job ${job.id} received — user=${data.user_id} meal=${data.meal}`);
+
+    const tokens = await get_tokens(data.user_id);
+    log(`[send] Found ${tokens.length} device token(s) for user=${data.user_id}`);
+    if (tokens.length === 0) {
+      log(`[send] No tokens for user=${data.user_id}, skipping ${data.meal} reminder`);
+      return;
+    }
+
+    const { title, body } = MEAL_COPY[data.meal];
+    log(`[send] Sending FCM multicast to ${tokens.length} token(s) — "${title}"`);
+    const response = await messaging().sendEachForMulticast({
+      tokens,
+      notification: { title, body },
+      data: { meal: data.meal },
+    });
+    log(`[send] FCM response — success=${response.successCount} failure=${response.failureCount}`);
+
+    const stale = response.responses
+      .map((r, i) =>
+        r.error?.code === "messaging/registration-token-not-registered"
+          ? tokens[i]
+          : null,
+      )
+      .filter((t): t is string => t !== null);
+
+    if (stale.length > 0) {
+      log(`[send] Removing ${stale.length} stale token(s) for user=${data.user_id}`);
+      await delete_stale_tokens(stale);
+    }
+
+    log(`[send] ${data.meal} reminder sent → user=${data.user_id} (ok=${response.successCount} stale_removed=${stale.length})`);
+  },
+  { connection, concurrency: 20 },
+);
+
+new Worker(
+  NOTIFY_QUEUE,
+  async (job) => {
+    const data = job.data as NotificationMessage;
+    log(`[notify] Job ${job.id} received — user=${data.user_id} title="${data.title}"`);
+
+    const tokens = await get_tokens(data.user_id);
+    log(`[notify] Found ${tokens.length} device token(s) for user=${data.user_id}`);
+    if (tokens.length === 0) {
+      log(`[notify] No tokens for user=${data.user_id}, skipping notification "${data.title}"`);
+      return;
+    }
+
+    log(`[notify] Sending FCM multicast to ${tokens.length} token(s) — "${data.title}"`);
+    const response = await messaging().sendEachForMulticast({
+      tokens,
+      notification: { title: data.title, body: data.body },
+      ...(data.data && { data: data.data }),
+    });
+    log(`[notify] FCM response — success=${response.successCount} failure=${response.failureCount}`);
+
+    const stale = response.responses
+      .map((r, i) =>
+        r.error?.code === "messaging/registration-token-not-registered"
+          ? tokens[i]
+          : null,
+      )
+      .filter((t): t is string => t !== null);
+
+    if (stale.length > 0) {
+      log(`[notify] Removing ${stale.length} stale token(s) for user=${data.user_id}`);
+      await delete_stale_tokens(stale);
+    }
+
+    log(`[notify] Notification "${data.title}" sent → user=${data.user_id} (ok=${response.successCount} stale_removed=${stale.length})`);
+  },
+  { connection, concurrency: 20 },
+);
+
+log(`Reminder worker ready — redis=${connection.host}:${connection.port}`);
