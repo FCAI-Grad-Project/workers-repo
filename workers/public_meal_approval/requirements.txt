@@ -1,0 +1,8 @@
+aio-pika==9.4.3
+requests
+pillow
+detoxify
+transformers
+torch
+torchvision
+openai

@@ -32,6 +32,26 @@ services:
     networks:
       - project
 
+  public-meal-approval:
+    build:
+      context: .
+      dockerfile: Dockerfile.ml
+    restart: unless-stopped
+    command: python -u workers/public_meal_approval/consumer.py
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://localhost:11434/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-ollama}
+      LLM_MODEL: ${LLM_MODEL:-qwen2.5vl}
+      NSFW_THRESHOLD: ${NSFW_THRESHOLD:-0.60}
+      TEXT_TOXICITY_THRESHOLD: ${TEXT_TOXICITY_THRESHOLD:-0.75}
+    networks:
+      - project
+
+
 networks:
   project:
     external: true
