@@ -105,11 +105,15 @@ new Worker(
   PREF_QUEUE,
   async (job) => {
     const data = job.data as PreferencesMessage;
-    log(`[pref] Job ${job.id} received — user=${data.user_id} tz=${data.time_zone} meals=${data.meals.length}`);
+    log(
+      `[pref] Job ${job.id} received — user=${data.user_id} tz=${data.time_zone} meals=${data.meals.length}`,
+    );
 
     for (const { meal, time } of data.meals) {
       const delay = ms_until_next(data.time_zone, time);
-      log(`[pref] Queuing ${meal} send for user=${data.user_id} at ${time} (delay=${delay}ms / ${(delay / 60000).toFixed(1)}min)`);
+      log(
+        `[pref] Queuing ${meal} send for user=${data.user_id} at ${time} (delay=${delay}ms / ${(delay / 60000).toFixed(1)}min)`,
+      );
       await sendQueue.add(
         "send",
         { user_id: data.user_id, meal } satisfies SendMessage,
@@ -120,7 +124,9 @@ new Worker(
     // Re-queue preferences at midnight+5 so tomorrow's cycle is scheduled in
     // Redis, not in memory — survives worker restarts
     const rescheduleDelay = ms_until_reschedule(data.time_zone);
-    log(`[pref] Queuing reschedule for user=${data.user_id} in ${(rescheduleDelay / 3600000).toFixed(2)}h`);
+    log(
+      `[pref] Queuing reschedule for user=${data.user_id} in ${(rescheduleDelay / 3600000).toFixed(2)}h`,
+    );
     await prefQueue.add("preferences", data, {
       delay: rescheduleDelay,
       removeOnComplete: true,
@@ -135,23 +141,33 @@ new Worker(
   SEND_QUEUE,
   async (job) => {
     const data = job.data as SendMessage;
-    log(`[send] Job ${job.id} received — user=${data.user_id} meal=${data.meal}`);
+    log(
+      `[send] Job ${job.id} received — user=${data.user_id} meal=${data.meal}`,
+    );
 
     const tokens = await get_tokens(data.user_id);
-    log(`[send] Found ${tokens.length} device token(s) for user=${data.user_id}`);
+    log(
+      `[send] Found ${tokens.length} device token(s) for user=${data.user_id}`,
+    );
     if (tokens.length === 0) {
-      log(`[send] No tokens for user=${data.user_id}, skipping ${data.meal} reminder`);
+      log(
+        `[send] No tokens for user=${data.user_id}, skipping ${data.meal} reminder`,
+      );
       return;
     }
 
     const { title, body } = MEAL_COPY[data.meal];
-    log(`[send] Sending FCM multicast to ${tokens.length} token(s) — "${title}"`);
+    log(
+      `[send] Sending FCM multicast to ${tokens.length} token(s) — "${title}"`,
+    );
     const response = await messaging().sendEachForMulticast({
       tokens,
       notification: { title, body },
       data: { meal: data.meal },
     });
-    log(`[send] FCM response — success=${response.successCount} failure=${response.failureCount}`);
+    log(
+      `[send] FCM response — success=${response.successCount} failure=${response.failureCount}`,
+    );
 
     const stale = response.responses
       .map((r, i) =>
@@ -162,11 +178,15 @@ new Worker(
       .filter((t): t is string => t !== null);
 
     if (stale.length > 0) {
-      log(`[send] Removing ${stale.length} stale token(s) for user=${data.user_id}`);
+      log(
+        `[send] Removing ${stale.length} stale token(s) for user=${data.user_id}`,
+      );
       await delete_stale_tokens(stale);
     }
 
-    log(`[send] ${data.meal} reminder sent → user=${data.user_id} (ok=${response.successCount} stale_removed=${stale.length})`);
+    log(
+      `[send] ${data.meal} reminder sent → user=${data.user_id} (ok=${response.successCount} stale_removed=${stale.length})`,
+    );
   },
   { connection, concurrency: 20 },
 );
@@ -175,22 +195,32 @@ new Worker(
   NOTIFY_QUEUE,
   async (job) => {
     const data = job.data as NotificationMessage;
-    log(`[notify] Job ${job.id} received — user=${data.user_id} title="${data.title}"`);
+    log(
+      `[notify] Job ${job.id} received — user=${data.user_id} title="${data.title}"`,
+    );
 
     const tokens = await get_tokens(data.user_id);
-    log(`[notify] Found ${tokens.length} device token(s) for user=${data.user_id}`);
+    log(
+      `[notify] Found ${tokens.length} device token(s) for user=${data.user_id}`,
+    );
     if (tokens.length === 0) {
-      log(`[notify] No tokens for user=${data.user_id}, skipping notification "${data.title}"`);
+      log(
+        `[notify] No tokens for user=${data.user_id}, skipping notification "${data.title}"`,
+      );
       return;
     }
 
-    log(`[notify] Sending FCM multicast to ${tokens.length} token(s) — "${data.title}"`);
+    log(
+      `[notify] Sending FCM multicast to ${tokens.length} token(s) — "${data.title}"`,
+    );
     const response = await messaging().sendEachForMulticast({
       tokens,
       notification: { title: data.title, body: data.body },
       ...(data.data && { data: data.data }),
     });
-    log(`[notify] FCM response — success=${response.successCount} failure=${response.failureCount}`);
+    log(
+      `[notify] FCM response — success=${response.successCount} failure=${response.failureCount}`,
+    );
 
     const stale = response.responses
       .map((r, i) =>
@@ -201,11 +231,15 @@ new Worker(
       .filter((t): t is string => t !== null);
 
     if (stale.length > 0) {
-      log(`[notify] Removing ${stale.length} stale token(s) for user=${data.user_id}`);
+      log(
+        `[notify] Removing ${stale.length} stale token(s) for user=${data.user_id}`,
+      );
       await delete_stale_tokens(stale);
     }
 
-    log(`[notify] Notification "${data.title}" sent → user=${data.user_id} (ok=${response.successCount} stale_removed=${stale.length})`);
+    log(
+      `[notify] Notification "${data.title}" sent → user=${data.user_id} (ok=${response.successCount} stale_removed=${stale.length})`,
+    );
   },
   { connection, concurrency: 20 },
 );
