@@ -1,7 +1,6 @@
 import { Worker, Queue } from "bullmq";
 import admin from "firebase-admin";
 import { DateTime } from "luxon";
-import { SQL } from "bun";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -24,6 +23,15 @@ interface NotificationMessage {
   body: string;
   data?: Record<string, string>;
 }
+
+type GetTokensResponse = {
+  success: boolean;
+  statusCode: number;
+  data: {
+    tokens: string[];
+  };
+  timestamp: string;
+};
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -52,18 +60,56 @@ function messaging(): admin.messaging.Messaging {
   return admin.messaging();
 }
 
-// ── Database ─────────────────────────────────────────────────────────────────
+// ── Internal API (device tokens) ──────────────────────────────────────────────
 
-const db = new SQL(process.env.POSTGRES_URL!);
+const API_BASE = (
+  process.env.INTERNAL_API_BASE_URL ?? "http://api:3000/api/internal/devices"
+).replace(/\/+$/, "");
+const API_KEY = process.env.INTERNAL_API_KEY;
 
-async function get_tokens(user_id: string): Promise<string[]> {
-  const rows =
-    await db`SELECT token FROM "DeviceToken" WHERE user_id = ${user_id}`;
-  return rows.map((r: { token: string }) => r.token);
+if (!API_KEY) {
+  throw new Error("INTERNAL_API_KEY is not set");
 }
 
-async function delete_stale_tokens(tokens: string[]): Promise<void> {
-  await db`DELETE FROM "DeviceToken" WHERE token = ANY(${db.array(tokens, "TEXT")})`;
+function tokens_url(user_id: string): string {
+  return `${API_BASE}/tokens/${encodeURIComponent(user_id)}`;
+}
+
+async function get_tokens(user_id: string): Promise<string[]> {
+  const res = await fetch(tokens_url(user_id), {
+    headers: { "x-internal-api-key": API_KEY },
+  });
+  if (!res.ok) {
+    throw new Error(
+      `get_tokens failed for user=${user_id}: ${res.status} ${res.statusText}`,
+    );
+  }
+  const body = (await res.json()) as GetTokensResponse;
+
+  if (!body?.data?.tokens || !Array.isArray(body.data.tokens)) {
+    throw new Error("Invalid tokens response");
+  }
+
+  return body.data.tokens;
+}
+
+async function delete_stale_tokens(
+  user_id: string,
+  tokens: string[],
+): Promise<void> {
+  const res = await fetch(tokens_url(user_id), {
+    method: "DELETE",
+    headers: {
+      "x-internal-api-key": API_KEY,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ tokens }),
+  });
+  if (!res.ok) {
+    throw new Error(
+      `delete_stale_tokens failed for user=${user_id}: ${res.status} ${res.statusText}`,
+    );
+  }
 }
 
 // ── Timing ───────────────────────────────────────────────────────────────────
@@ -181,7 +227,7 @@ new Worker(
       log(
         `[send] Removing ${stale.length} stale token(s) for user=${data.user_id}`,
       );
-      await delete_stale_tokens(stale);
+      await delete_stale_tokens(data.user_id, stale);
     }
 
     log(
@@ -234,7 +280,7 @@ new Worker(
       log(
         `[notify] Removing ${stale.length} stale token(s) for user=${data.user_id}`,
       );
-      await delete_stale_tokens(stale);
+      await delete_stale_tokens(data.user_id, stale);
     }
 
     log(

@@ -8,7 +8,8 @@ services:
     environment:
       REDIS_HOST: ${REDIS_HOST:-redis}
       REDIS_PORT: ${REDIS_PORT:-6379}
-      POSTGRES_URL: ${POSTGRES_URL}
+      INTERNAL_API_BASE_URL: ${INTERNAL_API_BASE_URL:-http://api:3000/api/internal/devices}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY}
       GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/firebase-service-account.json
     volumes:
       - ./secrets/firebase-service-account.json:/run/secrets/firebase-service-account.json:ro
