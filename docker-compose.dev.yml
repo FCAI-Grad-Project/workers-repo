@@ -1,0 +1,13 @@
+services:
+  public-meal-approval:
+    build:
+      target: dev
+    environment:
+      HF_TOKEN: ${HF_TOKEN}
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+      - torch-cache:/root/.cache/torch
+
+volumes:
+  hf-cache:
+  torch-cache:

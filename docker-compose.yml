@@ -1,10 +1,9 @@
 services:
   reminder-worker:
     build:
-      context: .
-      dockerfile: Dockerfile.bun
+      context: ./workers/reminders
+      dockerfile: Dockerfile
     container_name: reminder-worker
-    command: bun workers/reminders/consumer.ts
     restart: unless-stopped
     environment:
       REDIS_HOST: ${REDIS_HOST:-redis}
@@ -18,10 +17,9 @@ services:
 
   email-sender:
     build:
-      context: .
-      dockerfile: Dockerfile.python
+      context: ./workers/email_sender
+      dockerfile: Dockerfile
     restart: unless-stopped
-    command: python -u workers/email_sender/consumer.py
     environment:
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_PORT: 5672
@@ -34,10 +32,12 @@ services:
 
   public-meal-approval:
     build:
-      context: .
-      dockerfile: Dockerfile.ml
+      context: ./workers/public_meal_approval
+      dockerfile: Dockerfile
+      target: prod
+      secrets:
+        - hf_token
     restart: unless-stopped
-    command: python -u workers/public_meal_approval/consumer.py
     environment:
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_PORT: 5672
@@ -51,6 +51,10 @@ services:
     networks:
       - project
 
+
+secrets:
+  hf_token:
+    environment: HF_TOKEN
 
 networks:
   project:

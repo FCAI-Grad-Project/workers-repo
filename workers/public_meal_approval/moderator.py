@@ -107,7 +107,7 @@ def _build_meal_text(meal: dict) -> str:
 
 def _check_toxicity(text: str) -> dict:
     scores = _toxicity_model().predict(text)
-    max_score = max(scores.values())
+    max_score = float(max(scores.values()))
     return {
         "passed": max_score < TEXT_TOXICITY_THRESHOLD,
         "max_score": max_score,
@@ -123,10 +123,10 @@ def _download_image(url: str) -> Image.Image:
 
 def _check_nsfw(image: Image.Image) -> dict:
     results = _nsfw_classifier()(image)
-    nsfw_score = next(
-        (item["score"] for item in results if "nsfw" in item["label"].lower()), 0.0
+    nsfw_score = float(
+        next((item["score"] for item in results if "nsfw" in item["label"].lower()), 0.0)
     )
-    return {"passed": nsfw_score < NSFW_THRESHOLD, "score": float(nsfw_score)}
+    return {"passed": nsfw_score < NSFW_THRESHOLD, "score": nsfw_score}
 
 
 def _llm_validate(meal: dict) -> dict:
@@ -167,12 +167,15 @@ def moderate_meal(meal: dict) -> dict:
     toxicity = _check_toxicity(text)
     if not toxicity["passed"]:
         return _fail(meal_id, "text_toxicity", toxicity)
+    
+    image_url = meal["image_url"]
+    nsfw = None
+    if image_url:
+        image = _download_image(meal["image_url"])
 
-    image = _download_image(meal["image_url"])
-
-    nsfw = _check_nsfw(image)
-    if not nsfw["passed"]:
-        return _fail(meal_id, "image_nsfw", nsfw)
+        nsfw = _check_nsfw(image)
+        if not nsfw["passed"]:
+            return _fail(meal_id, "image_nsfw", nsfw)
 
     llm_result = _llm_validate(meal)
 
