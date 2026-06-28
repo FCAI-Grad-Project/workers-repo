@@ -21,6 +21,14 @@ LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://localhost:11434/v1")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "ollama")
 LLM_MODEL = os.getenv("LLM_MODEL", "qwen2.5vl")
 
+class RetryableError(Exception):
+    """Transient/infrastructure failure — the consumer should retry the message.
+
+    Anything that is a content problem (bad image URL, corrupt image, toxic text)
+    is NOT a RetryableError: it is returned as a normal _fail(...) rejection.
+    """
+
+
 PROMPT_INJECTION_PATTERNS = [
     r"ignore previous instructions",
     r"disregard all prior",
@@ -106,7 +114,10 @@ def _build_meal_text(meal: dict) -> str:
 
 
 def _check_toxicity(text: str) -> dict:
-    scores = _toxicity_model().predict(text)
+    try:
+        scores = _toxicity_model().predict(text)
+    except Exception as exc:
+        raise RetryableError(f"toxicity model failed: {exc}") from exc
     max_score = float(max(scores.values()))
     return {
         "passed": max_score < TEXT_TOXICITY_THRESHOLD,
@@ -115,14 +126,41 @@ def _check_toxicity(text: str) -> dict:
     }
 
 
+MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(15 * 1024 * 1024)))  # 15 MB
+
+
 def _download_image(url: str) -> Image.Image:
-    r = requests.get(url, timeout=20)
-    r.raise_for_status()
-    return Image.open(io.BytesIO(r.content)).convert("RGB")
+    """Fetch and decode the meal image.
+
+    Raises RetryableError for transient failures (network errors, 5xx host errors)
+    and ValueError for permanent content problems (bad URL, 4xx, non-image bytes).
+    """
+    try:
+        r = requests.get(url, timeout=20)
+    except (requests.Timeout, requests.ConnectionError) as exc:
+        raise RetryableError(f"image download network error: {exc}") from exc
+    except (requests.exceptions.MissingSchema, requests.exceptions.InvalidURL) as exc:
+        raise ValueError(f"invalid image url: {exc}") from exc
+
+    if r.status_code >= 500:
+        raise RetryableError(f"image host returned {r.status_code}")
+    if r.status_code >= 400:
+        raise ValueError(f"image url returned {r.status_code}")
+
+    if len(r.content) > MAX_IMAGE_BYTES:
+        raise ValueError(f"image too large ({len(r.content)} bytes)")
+
+    try:
+        return Image.open(io.BytesIO(r.content)).convert("RGB")
+    except Exception as exc:
+        raise ValueError(f"invalid image content: {exc}") from exc
 
 
 def _check_nsfw(image: Image.Image) -> dict:
-    results = _nsfw_classifier()(image)
+    try:
+        results = _nsfw_classifier()(image)
+    except Exception as exc:
+        raise RetryableError(f"nsfw model failed: {exc}") from exc
     nsfw_score = float(
         next((item["score"] for item in results if "nsfw" in item["label"].lower()), 0.0)
     )
@@ -171,7 +209,13 @@ def moderate_meal(meal: dict) -> dict:
     image_url = meal["image_url"]
     nsfw = None
     if image_url:
-        image = _download_image(meal["image_url"])
+        try:
+            image = _download_image(image_url)
+        except RetryableError:
+            raise
+        except Exception as exc:
+            # Permanent content problem (bad URL, 4xx, non-image) → reject the meal.
+            return _fail(meal_id, "image_download", {"error": str(exc), "url": image_url})
 
         nsfw = _check_nsfw(image)
         if not nsfw["passed"]:

@@ -5,10 +5,12 @@ services:
       dockerfile: Dockerfile
     container_name: reminder-worker
     restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       REDIS_HOST: ${REDIS_HOST:-redis}
       REDIS_PORT: ${REDIS_PORT:-6379}
-      INTERNAL_API_BASE_URL: ${INTERNAL_API_BASE_URL:-http://api:3000/api/internal/devices}
+      INTERNAL_API_BASE_URL: ${INTERNAL_API_BASE_URL:-http://bun-app:3000/api/internal/devices}
       INTERNAL_API_KEY: ${INTERNAL_API_KEY}
       GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/firebase-service-account.json
     volumes:
@@ -49,6 +51,9 @@ services:
       LLM_MODEL: ${LLM_MODEL:-qwen2.5vl}
       NSFW_THRESHOLD: ${NSFW_THRESHOLD:-0.60}
       TEXT_TOXICITY_THRESHOLD: ${TEXT_TOXICITY_THRESHOLD:-0.75}
+      MAX_IMAGE_BYTES: ${MAX_IMAGE_BYTES:-15728640}
+      MEAL_MAX_RETRIES: ${MEAL_MAX_RETRIES:-3}
+      MEAL_RETRY_DELAY_MS: ${MEAL_RETRY_DELAY_MS:-30000}
     networks:
       - project
 
