@@ -1,5 +1,5 @@
 aio-pika==9.4.3
-requests
+boto3
 pillow
 detoxify
 transformers

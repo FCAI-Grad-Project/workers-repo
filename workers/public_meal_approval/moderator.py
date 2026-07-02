@@ -5,7 +5,9 @@ import os
 import re
 from functools import lru_cache
 
-import requests
+import boto3
+from botocore.client import Config
+from botocore.exceptions import ClientError, ConnectionClosedError, EndpointConnectionError
 from PIL import Image
 from detoxify import Detoxify
 from openai import OpenAI
@@ -20,6 +22,13 @@ TEXT_TOXICITY_THRESHOLD = float(os.getenv("TEXT_TOXICITY_THRESHOLD", "0.75"))
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://localhost:11434/v1")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "ollama")
 LLM_MODEL = os.getenv("LLM_MODEL", "qwen2.5vl")
+
+# S3-compatible object storage (MinIO now; Cloudflare R2 / AWS S3 later).
+OBJECT_STORAGE_URL = os.getenv("OBJECT_STORAGE_URL", "")  # endpoint; "" → AWS default
+OBJECT_STORAGE_ACCESS_KEY = os.getenv("OBJECT_STORAGE_ACCESS_KEY", "")
+OBJECT_STORAGE_SECRET_KEY = os.getenv("OBJECT_STORAGE_SECRET_KEY", "")
+OBJECT_STORAGE_MEAL_BUCKET = os.getenv("OBJECT_STORAGE_MEAL_BUCKET", "meal")
+OBJECT_STORAGE_REGION = os.getenv("OBJECT_STORAGE_REGION", "auto")  # "auto" for R2; real region for AWS
 
 class RetryableError(Exception):
     """Transient/infrastructure failure — the consumer should retry the message.
@@ -89,6 +98,18 @@ def _llm_client() -> OpenAI:
     return OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY)
 
 
+@lru_cache(maxsize=1)
+def _storage_client():
+    return boto3.client(
+        "s3",
+        endpoint_url=OBJECT_STORAGE_URL or None,
+        aws_access_key_id=OBJECT_STORAGE_ACCESS_KEY,
+        aws_secret_access_key=OBJECT_STORAGE_SECRET_KEY,
+        region_name=OBJECT_STORAGE_REGION,
+        config=Config(signature_version="s3v4"),
+    )
+
+
 def _detect_prompt_injection(text: str) -> dict:
     lowered = text.lower()
     matches = [p for p in PROMPT_INJECTION_PATTERNS if re.search(p, lowered)]
@@ -129,29 +150,32 @@ def _check_toxicity(text: str) -> dict:
 MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(15 * 1024 * 1024)))  # 15 MB
 
 
-def _download_image(url: str) -> Image.Image:
-    """Fetch and decode the meal image.
+def _download_image(image_key: str) -> Image.Image:
+    """Fetch and decode the meal image from object storage by key.
 
-    Raises RetryableError for transient failures (network errors, 5xx host errors)
-    and ValueError for permanent content problems (bad URL, 4xx, non-image bytes).
+    Downloads directly with credentials (no presigned URL) so delayed jobs never
+    hit URL expiry. Raises RetryableError for transient failures (network errors,
+    storage 5xx) and ValueError for permanent content problems (missing object,
+    non-image bytes).
     """
     try:
-        r = requests.get(url, timeout=20)
-    except (requests.Timeout, requests.ConnectionError) as exc:
-        raise RetryableError(f"image download network error: {exc}") from exc
-    except (requests.exceptions.MissingSchema, requests.exceptions.InvalidURL) as exc:
-        raise ValueError(f"invalid image url: {exc}") from exc
+        obj = _storage_client().get_object(Bucket=OBJECT_STORAGE_MEAL_BUCKET, Key=image_key)
+        content = obj["Body"].read()
+    except ClientError as exc:
+        code = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+        err = exc.response.get("Error", {}).get("Code")
+        # Missing object / access / bad bucket = permanent → reject the meal.
+        if code in (403, 404) or err in ("NoSuchKey", "NoSuchBucket", "AccessDenied"):
+            raise ValueError(f"object not found: {image_key} ({exc})") from exc
+        raise RetryableError(f"storage error fetching {image_key}: {exc}") from exc
+    except (EndpointConnectionError, ConnectionClosedError) as exc:
+        raise RetryableError(f"storage network error: {exc}") from exc
 
-    if r.status_code >= 500:
-        raise RetryableError(f"image host returned {r.status_code}")
-    if r.status_code >= 400:
-        raise ValueError(f"image url returned {r.status_code}")
-
-    if len(r.content) > MAX_IMAGE_BYTES:
-        raise ValueError(f"image too large ({len(r.content)} bytes)")
+    if len(content) > MAX_IMAGE_BYTES:
+        raise ValueError(f"image too large ({len(content)} bytes)")
 
     try:
-        return Image.open(io.BytesIO(r.content)).convert("RGB")
+        return Image.open(io.BytesIO(content)).convert("RGB")
     except Exception as exc:
         raise ValueError(f"invalid image content: {exc}") from exc
 
@@ -206,16 +230,16 @@ def moderate_meal(meal: dict) -> dict:
     if not toxicity["passed"]:
         return _fail(meal_id, "text_toxicity", toxicity)
     
-    image_url = meal["image_url"]
+    image_key = meal.get("image_key")
     nsfw = None
-    if image_url:
+    if image_key:
         try:
-            image = _download_image(image_url)
+            image = _download_image(image_key)
         except RetryableError:
             raise
         except Exception as exc:
-            # Permanent content problem (bad URL, 4xx, non-image) → reject the meal.
-            return _fail(meal_id, "image_download", {"error": str(exc), "url": image_url})
+            # Permanent content problem (missing object, non-image) → reject the meal.
+            return _fail(meal_id, "image_download", {"error": str(exc), "key": image_key})
 
         nsfw = _check_nsfw(image)
         if not nsfw["passed"]:
