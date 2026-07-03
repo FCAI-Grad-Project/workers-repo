@@ -41,6 +41,12 @@ async def on_message(
     channel: aio_pika.abc.AbstractChannel,
 ) -> None:
     meal_id = "?"
+
+    # Phase 1: process the message. No broker calls in here — a failed
+    # publish/ack must not be classified as a moderation failure.
+    result = None
+    error: Exception | None = None
+    retryable = False
     try:
         payload = json.loads(message.body)
         meal = payload["data"]
@@ -49,45 +55,55 @@ async def on_message(
 
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(_executor, moderate_meal, meal)
-
-        await channel.default_exchange.publish(
-            aio_pika.Message(
-                body=json.dumps(result).encode(),
-                delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-            ),
-            routing_key=OUTPUT_QUEUE,
-        )
-        await message.ack()
-        log.info("Finished meal %s — approved=%s", meal_id, result.get("approved"))
-
     except RetryableError as exc:
-        # Transient/infra failure — retry via the delay queue, then dead-letter.
-        retry_count = get_retry_count(message)
-        if retry_count < MAX_RETRIES:
+        error, retryable = exc, True
+    except Exception as exc:
+        error, retryable = exc, False
+
+    # Phase 2: broker operations. If these fail the channel/connection is
+    # broken — leave the message unacked so it is redelivered on reconnect.
+    try:
+        if error is None:
+            await channel.default_exchange.publish(
+                aio_pika.Message(
+                    body=json.dumps(result).encode(),
+                    delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+                ),
+                routing_key=OUTPUT_QUEUE,
+            )
+            await message.ack()
+            log.info(
+                "Finished meal %s — approved=%s", meal_id, result.get("approved")
+            )
+        elif retryable and (retry_count := get_retry_count(message)) < MAX_RETRIES:
+            # Transient/infra failure — retry via the delay queue.
             log.warning(
                 "meal %s transient error (attempt %d/%d): %s — retrying in %ds",
                 meal_id,
                 retry_count + 1,
                 MAX_RETRIES,
-                exc,
+                error,
                 RETRY_DELAY_MS // 1000,
             )
             await message.nack(requeue=False)  # routed to RETRY_QUEUE via DLX
         else:
-            log.error(
-                "meal %s dead-lettered after %d retries: %s",
-                meal_id,
-                MAX_RETRIES,
-                exc,
-            )
-            await _dead_letter(channel, message.body, meal_id, str(exc))
+            # Retries exhausted, or permanent (e.g. malformed payload).
+            if retryable:
+                log.error(
+                    "meal %s dead-lettered after %d retries: %s",
+                    meal_id,
+                    MAX_RETRIES,
+                    error,
+                )
+            else:
+                log.error("meal %s permanent error: %s", meal_id, error)
+            await _dead_letter(channel, message.body, meal_id, str(error))
             await message.ack()
-
-    except Exception as exc:
-        # Unexpected/non-retryable (e.g. malformed payload) — dead-letter immediately.
-        log.error("meal %s permanent error: %s", meal_id, exc)
-        await _dead_letter(channel, message.body, meal_id, str(exc))
-        await message.ack()
+    except Exception:
+        log.exception(
+            "meal %s: broker operation failed — message will be redelivered",
+            meal_id,
+        )
 
 
 async def _dead_letter(
@@ -146,9 +162,13 @@ async def main() -> None:
                 await channel.declare_queue(FAILED_QUEUE, durable=True)
 
                 log.info("Waiting for meals on %s", INPUT_QUEUE)
+                # Keep strong references so in-flight tasks can't be GC'd.
+                tasks: set[asyncio.Task] = set()
                 async with queue.iterator() as queue_iter:
                     async for message in queue_iter:
-                        asyncio.create_task(on_message(message, channel))
+                        task = asyncio.create_task(on_message(message, channel))
+                        tasks.add(task)
+                        task.add_done_callback(tasks.discard)
 
         except Exception as exc:
             log.warning("Connection error (%s), retrying in 5s…", exc)

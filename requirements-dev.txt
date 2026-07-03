@@ -1,0 +1,13 @@
+# Test dependencies for the Python workers (email_sender, public_meal_approval).
+# The heavy ML libraries (torch, detoxify, transformers) are intentionally NOT
+# needed — tests stub them (see workers/public_meal_approval/conftest.py).
+#
+#   python3 -m venv .venv
+#   .venv/bin/pip install -r requirements-dev.txt
+pytest
+pytest-asyncio
+aio-pika
+httpx
+boto3
+pillow
+openai

@@ -36,27 +36,41 @@ async def on_message(
     client: httpx.AsyncClient,
     channel: aio_pika.abc.AbstractChannel,
 ) -> None:
+    to = "?"
+
+    # Phase 1: process the message. No broker calls in here — a failed ack
+    # must not be classified as a send failure (it would resend the email).
+    error: Exception | None = None
     try:
         data = json.loads(message.body)
+        to = data["to"]
         await send_email(
             client=client,
-            to=data["to"],
+            to=to,
             subject=data["subject"],
             html=data.get("html", ""),
             text=data.get("text", ""),
             from_email=data["from"]["email"],
             from_name=data["from"]["name"],
         )
-        await message.ack()
-        log.info("Sent email to %s", data["to"])
     except Exception as exc:
+        error = exc
+
+    # Phase 2: broker operations. If these fail the channel/connection is
+    # broken — leave the message unacked so it is redelivered on reconnect.
+    try:
+        if error is None:
+            await message.ack()
+            log.info("Sent email to %s", to)
+            return
+
         retry_count = get_retry_count(message)
         if retry_count < MAX_RETRIES:
             log.warning(
                 "Failed to send email (attempt %d/%d): %s — retrying in %ds",
                 retry_count + 1,
                 MAX_RETRIES,
-                exc,
+                error,
                 RETRY_DELAY_MS // 1000,
             )
             await message.nack(requeue=False)  # routed to RETRY_QUEUE via DLX
@@ -64,7 +78,7 @@ async def on_message(
             log.error(
                 "Failed to send email after %d attempts: %s — dead-lettering",
                 MAX_RETRIES,
-                exc,
+                error,
             )
             await channel.default_exchange.publish(
                 aio_pika.Message(
@@ -74,6 +88,11 @@ async def on_message(
                 routing_key=FAILED_QUEUE,
             )
             await message.ack()
+    except Exception:
+        log.exception(
+            "Broker operation failed for email to %s — message will be redelivered",
+            to,
+        )
 
 
 async def main() -> None:
@@ -123,9 +142,15 @@ async def main() -> None:
                         MAX_RETRIES,
                         RETRY_DELAY_MS // 1000,
                     )
+                    # Keep strong references so in-flight tasks can't be GC'd.
+                    tasks: set[asyncio.Task] = set()
                     async with queue.iterator() as queue_iter:
                         async for message in queue_iter:
-                            asyncio.create_task(on_message(message, client, channel))
+                            task = asyncio.create_task(
+                                on_message(message, client, channel)
+                            )
+                            tasks.add(task)
+                            task.add_done_callback(tasks.discard)
             except Exception as exc:
                 log.warning("Connection error (%s), retrying in 5s…", exc)
                 await asyncio.sleep(5)

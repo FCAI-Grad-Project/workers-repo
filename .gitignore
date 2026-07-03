@@ -37,3 +37,8 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 CLAUDE.md
 
 secrets
+
+# python
+.venv
+__pycache__/
+.pytest_cache/
