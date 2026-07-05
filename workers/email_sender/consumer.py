@@ -5,7 +5,6 @@ import os
 
 import aio_pika
 import aio_pika.abc
-import httpx
 
 from mailer import send_email
 
@@ -33,7 +32,6 @@ def get_retry_count(message: aio_pika.abc.AbstractIncomingMessage) -> int:
 
 async def on_message(
     message: aio_pika.abc.AbstractIncomingMessage,
-    client: httpx.AsyncClient,
     channel: aio_pika.abc.AbstractChannel,
 ) -> None:
     to = "?"
@@ -45,7 +43,6 @@ async def on_message(
         data = json.loads(message.body)
         to = data["to"]
         await send_email(
-            client=client,
             to=to,
             subject=data["subject"],
             html=data.get("html", ""),
@@ -96,65 +93,63 @@ async def on_message(
 
 
 async def main() -> None:
-    async with httpx.AsyncClient(timeout=30) as client:
-        while True:
-            try:
-                connection = await aio_pika.connect_robust(
-                    host=os.environ.get("RABBITMQ_HOST", "rabbitmq"),
-                    port=int(os.environ.get("RABBITMQ_PORT", 5672)),
-                    login=os.environ["RABBITMQ_DEFAULT_USER"],
-                    password=os.environ["RABBITMQ_DEFAULT_PASS"],
-                    heartbeat=60,
+    while True:
+        try:
+            connection = await aio_pika.connect_robust(
+                host=os.environ.get("RABBITMQ_HOST", "rabbitmq"),
+                port=int(os.environ.get("RABBITMQ_PORT", 5672)),
+                login=os.environ["RABBITMQ_DEFAULT_USER"],
+                password=os.environ["RABBITMQ_DEFAULT_PASS"],
+                heartbeat=60,
+            )
+            async with connection:
+                channel = await connection.channel()
+                await channel.set_qos(prefetch_count=PREFETCH_COUNT)
+
+                # Retry queue: holds failed messages for RETRY_DELAY_MS, then
+                # dead-letters them back to email_queue for another attempt.
+                await channel.declare_queue(
+                    RETRY_QUEUE,
+                    durable=True,
+                    arguments={
+                        "x-message-ttl": RETRY_DELAY_MS,
+                        "x-dead-letter-exchange": "",
+                        "x-dead-letter-routing-key": QUEUE,
+                    },
                 )
-                async with connection:
-                    channel = await connection.channel()
-                    await channel.set_qos(prefetch_count=PREFETCH_COUNT)
 
-                    # Retry queue: holds failed messages for RETRY_DELAY_MS, then
-                    # dead-letters them back to email_queue for another attempt.
-                    await channel.declare_queue(
-                        RETRY_QUEUE,
-                        durable=True,
-                        arguments={
-                            "x-message-ttl": RETRY_DELAY_MS,
-                            "x-dead-letter-exchange": "",
-                            "x-dead-letter-routing-key": QUEUE,
-                        },
-                    )
+                # Main queue: nacked messages go to the retry queue.
+                queue = await channel.declare_queue(
+                    QUEUE,
+                    durable=True,
+                    arguments={
+                        "x-dead-letter-exchange": "",
+                        "x-dead-letter-routing-key": RETRY_QUEUE,
+                    },
+                )
 
-                    # Main queue: nacked messages go to the retry queue.
-                    queue = await channel.declare_queue(
-                        QUEUE,
-                        durable=True,
-                        arguments={
-                            "x-dead-letter-exchange": "",
-                            "x-dead-letter-routing-key": RETRY_QUEUE,
-                        },
-                    )
+                # Failed queue: permanent graveyard after MAX_RETRIES exhausted.
+                await channel.declare_queue(FAILED_QUEUE, durable=True)
 
-                    # Failed queue: permanent graveyard after MAX_RETRIES exhausted.
-                    await channel.declare_queue(FAILED_QUEUE, durable=True)
-
-                    log.info(
-                        "Waiting for messages on %s (prefetch=%d, max_retries=%d, retry_delay=%ds)",
-                        QUEUE,
-                        PREFETCH_COUNT,
-                        MAX_RETRIES,
-                        RETRY_DELAY_MS // 1000,
-                    )
-                    # Keep strong references so in-flight tasks can't be GC'd.
-                    tasks: set[asyncio.Task] = set()
-                    async with queue.iterator() as queue_iter:
-                        async for message in queue_iter:
-                            task = asyncio.create_task(
-                                on_message(message, client, channel)
-                            )
-                            tasks.add(task)
-                            task.add_done_callback(tasks.discard)
-            except Exception as exc:
-                log.warning("Connection error (%s), retrying in 5s…", exc)
-                await asyncio.sleep(5)
+                log.info(
+                    "Waiting for messages on %s (prefetch=%d, max_retries=%d, retry_delay=%ds)",
+                    QUEUE,
+                    PREFETCH_COUNT,
+                    MAX_RETRIES,
+                    RETRY_DELAY_MS // 1000,
+                )
+                # Keep strong references so in-flight tasks can't be GC'd.
+                tasks: set[asyncio.Task] = set()
+                async with queue.iterator() as queue_iter:
+                    async for message in queue_iter:
+                        task = asyncio.create_task(on_message(message, channel))
+                        tasks.add(task)
+                        task.add_done_callback(tasks.discard)
+        except Exception as exc:
+            log.warning("Connection error (%s), retrying in 5s…", exc)
+            await asyncio.sleep(5)
 
 
 if __name__ == "__main__":
     asyncio.run(main())
+

@@ -1,27 +1,37 @@
 import os
+from email.message import EmailMessage
 
-import httpx
+import aiosmtplib
 
+async def send_email(
+    to: str,
+    subject: str,
+    html: str,
+    text: str,
+    from_email: str = None,
+    from_name: str = "FitBite",
+):
+    gmail_email = os.environ["GMAIL_EMAIL"]
+    gmail_password = os.environ["GMAIL_APP_PASSWORD"]
 
-async def send_email(client: httpx.AsyncClient, to: str, subject: str, html: str, text: str, from_email: str, from_name: str) -> None:
-    token = os.environ["MAILTRAP_TOKEN"]
-    inbox_id = os.environ["MAILTRAP_INBOX_ID"]
+    from_email = from_email or gmail_email
 
-    payload = {
-        "from": {"email": from_email, "name": from_name},
-        "to": to,
-        "subject": subject,
-    }
-    if html:
-        payload["html"] = html
+    message = EmailMessage()
+    message["From"] = f"{from_name} <{from_email}>"
+    message["To"] = to
+    message["Subject"] = subject
+
     if text:
-        payload["text"] = text
+        message.set_content(text)
 
-    response = await client.post(
-        f"https://sandbox.api.mailtrap.io/api/send/{inbox_id}",
-        json=payload,
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+    if html:
+        message.add_alternative(html, subtype="html")
+
+    await aiosmtplib.send(
+        message,
+        hostname="smtp.gmail.com",
+        port=587,
+        start_tls=True,
+        username=gmail_email,
+        password=gmail_password,
     )
-    if not response.is_success:
-        raise Exception(f"Mailtrap {response.status_code}: {response.text}")
-    response.raise_for_status()
