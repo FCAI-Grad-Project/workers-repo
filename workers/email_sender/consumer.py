@@ -41,7 +41,15 @@ async def on_message(
     error: Exception | None = None
     try:
         data = json.loads(message.body)
-        to = data["to"]
+
+        to_field = data["to"]
+        if isinstance(to_field, list):
+            to = ", ".join(item["email"] for item in to_field)
+        elif isinstance(to_field, dict):
+            to = to_field["email"]
+        else:
+            to = to_field
+
         await send_email(
             to=to,
             subject=data["subject"],
